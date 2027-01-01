@@ -61,8 +61,11 @@ In `emontx` platform:
 
 - **id** (*Optional*, [ID](/guides/configuration-types/#id)): Manually specify the ID used for code generation or multiple hubs.
 - **uart_id** (*Optional*, [ID](/guides/configuration-types/#id)): Manually specify the ID of the [UART Component](/components/uart) if you want to use multiple UART buses.
+- **shared_uart** (*Optional*, [ID](/guides/configuration-types/#id)): The ID of a second UART that the hub creates for a
+  [Serial Proxy](/components/serial_proxy/), so that the serial port of the EmonTx can be used over the network while
+  the sensors keep updating. See [Sharing the UART with a Serial Proxy](#sharing-the-uart-with-a-serial-proxy).
 - **lock_on_reboot** (*Optional*, boolean or `auto`): The ESPHome device sends `emonlock` to the EmonTx right before it reboots (OTA update, restart, safe mode, ...), and `emonunlock` once it has booted. While locked, the EmonTx ignores configuration commands, so serial noise during the reboot cannot change its settings. A crash, watchdog reset or power loss skips the lock. These commands need EmonTx firmware v1.2.0 or later: older firmware reads them as a request to enter the bootloader. Defaults to `auto`.
-  - `auto`: ESPHome asks the EmonTx for its firmware version with the `v` command after it boots, and only sends the lock commands to firmware v1.2.0 or later. Nothing else is sent to older firmware. If no version arrives (ESPHome asks up to three times), no lock command is sent either: an EmonTx locked before the reboot then stays locked until it restarts or receives `emonunlock` (see [emontx.send_command](#actions)).
+  - `auto`: ESPHome asks the EmonTx for its firmware version with the `v` command after it boots, and only sends the lock commands to firmware v1.2.0 or later. Nothing else is sent to older firmware, nor to a firmware that reports no version number, such as a local build. If no version arrives (ESPHome asks up to three times), no lock command is sent either: an EmonTx locked before the reboot then stays locked until it restarts or receives `emonunlock` (see [emontx.send_command](#actions)).
   - `true`: always send the lock commands. Only use this with firmware v1.2.0 or later.
   - `false`: never send them.
 - **on_json** (*Optional*): An automation that will be triggered whenever new JSON data is received from the EmonTx. Within this trigger, the `raw_json` variable (`StringRef`) contains the received JSON data as a string. A parsed JSON object is also available as the `json` variable (`JsonObject`), which can be used to access and manipulate specific fields in the JSON data.
@@ -97,12 +100,19 @@ button:
 - **id** (*Required*, [ID](/guides/configuration-types/#id)): The ID of the EmonTx hub.
 - **command** (*Required*, string, [templatable](/automations/actions/#all-actions)): The command string to send.
 
+With [`shared_uart`](#sharing-the-uart-with-a-serial-proxy), a command is at most 63 printable ASCII characters, and it
+is sent in turn with the commands of the serial client.
+
 ### `emontx.pause` / `emontx.resume` Actions
 
 Suspend or resume processing of the UART by the EmonTx hub. While paused, the hub does not read any
 bytes from the UART and `emontx.send_command` is ignored, so another component sharing the same UART
 can take exclusive ownership of it, for example a [Serial Proxy](/components/serial_proxy/) used to
 flash or debug the EmonTx from a computer.
+
+To use the serial port over the network without pausing the hub, see
+[Sharing the UART with a Serial Proxy](#sharing-the-uart-with-a-serial-proxy). Pausing is still the way to flash the
+EmonTx from a computer through the proxy.
 
 Sensors are not updated and `on_json` / `on_data` are not triggered while paused. On resume, the
 line that was interrupted by the pause is discarded, so only complete lines are processed.
@@ -161,6 +171,69 @@ Check whether the EmonTx hub is currently paused.
 #### Configuration Variables
 
 - **id** (*Required*, [ID](/guides/configuration-types/#id)): The ID of the EmonTx hub.
+
+## Sharing the UART with a Serial Proxy
+
+With `shared_uart`, the hub stays the only user of the UART of the EmonTx and creates a second UART, which exists only
+in software. A [Serial Proxy](/components/serial_proxy/) on that second UART gives a client on the network, such as
+Home Assistant, the serial port of the EmonTx: the client reads everything the EmonTx sends and can send it commands,
+while the sensors, `on_json` and `on_data` keep working.
+
+```yaml
+uart:
+  id: emontx_uart
+  rx_pin: GPIOXX
+  tx_pin: GPIOXX
+  baud_rate: 115200
+  rx_buffer_size: 2048
+
+emontx:
+  uart_id: emontx_uart
+  shared_uart: emontx_port
+
+serial_proxy:
+  - uart_id: emontx_port
+    name: EmonTx
+    port_type: TTL
+```
+
+`uart_id` has to be given on the hub, since the configuration now has two UARTs. The Serial Proxy is required, and it
+is the only component that may use the shared UART. It must not use the UART of the EmonTx itself.
+
+### What the Client Reads
+
+The client receives every complete line of the EmonTx, data lines and replies to commands alike, each ended with
+CR LF. Lines that arrived before the client connected are not delivered. A client that reads too slowly loses whole
+lines, never parts of one; the hub then logs a warning.
+
+### What the Client Writes
+
+The hub collects what the client writes into lines, ended by CR, LF or both, and sends each line to the EmonTx as one
+command. A command is at most 63 printable ASCII characters; anything else is dropped with a warning in the log. The
+shared UART is therefore a command line, not a byte pipe: it can't be used to flash the EmonTx, and the baud rate and
+the other line settings a client asks for are ignored.
+
+The commands of the client, those of [`emontx.send_command`](#emontx-send_command-action) and the ones the hub sends
+itself (`v`, `emonlock`, `emonunlock`) go out one at a time, with the pause the EmonTx needs between two commands. Up
+to 8 commands wait in a queue.
+
+### Commands That Ask for Confirmation
+
+Some commands of the EmonTx, such as `e` (enter the bootloader) or `z` (zero the accumulators), ask a question and
+wait up to 30 seconds for `y`. Only the client that sent the command can answer it. When a command of another origin
+follows while a question may still be open (another client, a client that closed and opened the port again, or
+`emontx.send_command`), the hub first sends a line with `#`, which makes the EmonTx cancel the question. The client
+then sees `#` and `Cancelled` before the reply to its command.
+
+### During a Pause or a Firmware Update
+
+While the hub is paused with [`emontx.pause`](#emontx-pause--emontx-resume-actions), and while the
+[EmonTx update platform](/components/update/emontx/) writes a firmware, nothing is forwarded in either direction. The
+commands of the client are dropped, and the client reads this line once:
+
+```text
+ESPHome: the port is paused, commands are dropped
+```
 
 ## Quick Start
 

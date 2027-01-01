@@ -55,6 +55,9 @@ also refused while the emonTx is paused with
 [`emontx.pause`](/components/sensor/emontx/#emontx-pause--emontx-resume-actions), and `emontx.resume` has no
 effect until a running update has ended.
 
+With [`shared_uart`](/components/sensor/emontx/#sharing-the-uart-with-a-serial-proxy), the serial client receives
+nothing while the firmware is written, and its commands are dropped until the update has ended.
+
 An update also fails while the emonTx is locked. The emonTx then keeps its firmware; unlock it by sending
 `emonunlock` with [`emontx.send_command`](/components/sensor/emontx/#emontx-send_command-action), and start the
 update again.
